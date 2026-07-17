@@ -1,0 +1,775 @@
+from __future__ import annotations
+
+import json
+import re
+import time
+from pathlib import Path
+from typing import Any, Iterable, Optional
+from urllib import error as urllib_error
+from urllib import request as urllib_request
+
+from agent_project.core.schemas import (
+    BenchmarkResult,
+    AIMessage,
+    LLMRequest,
+    LLMResponse,
+    Plan,
+    PlanStep,
+    ToolCall,
+    ToolSchema,
+    ToolMessage,
+    UsageStats,
+)
+from agent_project.core.utils import append_jsonl, ensure_dir, now_iso, read_yaml, write_json
+
+
+PARSE_ERROR_CONTENT = "The model output could not be parsed into a valid AIMessage."
+PLAN_PARSE_ERROR_CONTENT = "The model output could not be parsed into a valid Plan JSON string."
+
+
+def _model_dump(obj: Any) -> Any:
+    if hasattr(obj, "model_dump"):
+        return obj.model_dump()
+    if isinstance(obj, list):
+        return [_model_dump(item) for item in obj]
+    return obj
+
+
+def _message_dicts(messages: Iterable[Any]) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = []
+    for message in messages:
+        if hasattr(message, "model_dump"):
+            result.append(message.model_dump())
+        elif isinstance(message, dict):
+            result.append(message)
+        else:
+            result.append({"role": _message_role(message), "content": _message_content(message)})
+    return result
+
+
+def _message_role(message: Any) -> str:
+    return getattr(message, "role", "")
+
+
+def _message_content(message: Any) -> str:
+    return getattr(message, "content", "") or ""
+
+
+def _iter_tool_messages(messages: Iterable[Any]) -> list[ToolMessage]:
+    return [message for message in messages if _message_role(message) == "tool"]
+
+
+def _latest_user_text(messages: Iterable[Any]) -> str:
+    for message in reversed(list(messages)):
+        if _message_role(message) == "user":
+            return _message_content(message)
+    return ""
+
+
+def _latest_system_text(messages: Iterable[Any]) -> str:
+    for message in reversed(list(messages)):
+        if _message_role(message) == "system":
+            return _message_content(message)
+    return ""
+
+
+def _tool_names(tools_schema: Optional[list[Any]]) -> set[str]:
+    names: set[str] = set()
+    for tool in tools_schema or []:
+        function = getattr(tool, "function", None)
+        if function is not None and getattr(function, "name", None):
+            names.add(function.name)
+            continue
+        if isinstance(tool, dict):
+            fn = tool.get("function", {})
+            if isinstance(fn, dict) and fn.get("name"):
+                names.add(str(fn["name"]))
+    return names
+
+
+def _tool_schema_to_native_tools(tools_schema: Optional[list[Any]]) -> list[dict[str, Any]]:
+    native_tools: list[dict[str, Any]] = []
+    for tool in tools_schema or []:
+        function = getattr(tool, "function", None)
+        if function is not None:
+            native_tools.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": function.name,
+                        "description": function.description,
+                        "parameters": function.parameters,
+                    },
+                }
+            )
+            continue
+        if isinstance(tool, dict):
+            function_dict = tool.get("function", {})
+            if isinstance(function_dict, dict) and function_dict.get("name"):
+                native_tools.append(
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": function_dict.get("name"),
+                            "description": function_dict.get("description", ""),
+                            "parameters": function_dict.get("parameters", {"type": "object", "properties": {}}),
+                        },
+                    }
+                )
+    return native_tools
+
+
+def _extract_expression(text: str) -> str:
+    match = re.search(r"[-+*/().\d\s]+", text)
+    if not match:
+        return "1 + 1"
+    expression = match.group(0).strip()
+    return expression or "1 + 1"
+
+
+def _extract_path(text: str) -> str:
+    match = re.search(r"([\w./-]+\.(?:txt|md|csv|tsv|json))", text)
+    if match:
+        return match.group(1)
+    return "docs/agent_intro.txt"
+
+
+def _parse_tool_content(tool_message: ToolMessage) -> Any:
+    content = tool_message.content or ""
+    try:
+        return json.loads(content)
+    except (TypeError, json.JSONDecodeError):
+        return content
+
+
+def _three_points(text: str) -> list[str]:
+    parts = [
+        part.strip(" \t\r\n。.!！?")
+        for part in re.split(r"\n+|(?<=[。！？!?])", text)
+        if part.strip()
+    ]
+    points: list[str] = []
+    for part in parts:
+        if part and part not in points:
+            points.append(part)
+        if len(points) == 3:
+            break
+    while len(points) < 3:
+        points.append("The tool result did not provide more extractable details")
+    return points
+
+
+def _extract_goal(text: str) -> str:
+    text = text.strip()
+    if not text:
+        return "Plan-first task"
+    if len(text) <= 80:
+        return text
+    return text[:80].rstrip() + "..."
+
+
+def _build_mock_plan(request: LLMRequest) -> tuple[str, AIMessage]:
+    user_text = _latest_user_text(request.messages)
+    system_text = _latest_system_text(request.messages)
+    goal = _extract_goal(user_text or system_text or "Plan-first task")
+
+    steps = [
+        PlanStep(step_id=1, description=f"Analyze the user request: {goal}", depends_on=[]),
+        PlanStep(
+            step_id=2,
+            description="Dispatch specialized sub-agents or tools for each independent subtask.",
+            depends_on=[],
+        ),
+        PlanStep(
+            step_id=3,
+            description="Aggregate all subtask outputs into a final report.",
+            depends_on=[1, 2],
+        ),
+    ]
+
+    plan = Plan(goal=goal, steps=steps)
+    plan_json = plan.model_dump_json(ensure_ascii=False)
+    ai_message = AIMessage(
+        content="I have generated a DAG plan for downstream execution.",
+        plan=plan_json,
+        tool_calls=None,
+    )
+    return plan_json, ai_message
+
+
+def _answer_from_tool_message(tool_message: ToolMessage) -> AIMessage:
+    payload = _parse_tool_content(tool_message)
+    if tool_message.status != "success":
+        detail = payload
+        if isinstance(payload, dict):
+            detail = payload.get("error") or payload.get("message") or payload
+        return AIMessage(
+            content=f"Tool execution failed, so I cannot complete the request reliably: {detail}",
+            tool_calls=[],
+        )
+
+    if isinstance(payload, dict):
+        if "content" in payload and isinstance(payload["content"], str):
+            points = _three_points(payload["content"])
+            answer = "Three key points from the tool result:\n" + "\n".join(
+                f"{index}. {point}" for index, point in enumerate(points, 1)
+            )
+            return AIMessage(content=answer, tool_calls=[])
+        if "result" in payload:
+            return AIMessage(content=f"Based on the tool result, the answer is {payload['result']}.", tool_calls=[])
+        return AIMessage(
+            content="Based on the tool result: " + json.dumps(payload, ensure_ascii=False),
+            tool_calls=[],
+        )
+
+    return AIMessage(content=f"Based on the tool result: {payload}", tool_calls=[])
+
+
+def _normal_system_prompt() -> str:
+    return (
+        "You are a local tool-using agent. "
+        "If a tool is needed, choose exactly one tool and wait for its ToolMessage before deciding whether another tool is needed. "
+        "Never request multiple tools in the same response. "
+        "If tool results are provided, answer based on the tool results. "
+        "Output exactly one valid JSON object. "
+        'Valid schema A: {"content":"final answer text","tool_calls":[]}. '
+        'Valid schema B: {"content":"","tool_calls":[{"id":"call_001","name":"file_reader","args":{"path":"docs/agent_intro.txt","max_chars":2000}}]}.'
+    )
+
+
+def _plan_system_prompt() -> str:
+    return (
+        "You are a planning agent. "
+        "Your job is to decompose the user request into a DAG execution plan. "
+        "Output only one strict JSON object with keys goal and steps. "
+        "goal must summarize the user request. "
+        "Each step must include step_id, description, and depends_on. "
+        "Do not output markdown, explanations, or extra text."
+    )
+
+
+def _apply_system_instructions(messages: list[dict[str, Any]], instruction: str) -> list[dict[str, Any]]:
+    result = [dict(message) for message in messages]
+    if result and result[0].get("role") == "system":
+        result[0]["content"] = f"{result[0].get('content', '').strip()}\n\n{instruction}".strip()
+    else:
+        result.insert(0, {"role": "system", "content": instruction})
+    return result
+
+
+def _append_user_reminder(messages: list[dict[str, Any]], reminder: str) -> list[dict[str, Any]]:
+    result = [dict(message) for message in messages]
+    for message in reversed(result):
+        if message.get("role") == "user":
+            message["content"] = f"{message.get('content', '')}\n\n{reminder}".strip()
+            break
+    return result
+
+
+def _build_normal_prompt_messages(messages: Iterable[Any], tools_schema: Optional[list[Any]]) -> list[dict[str, Any]]:
+    prompt_messages = _message_dicts(messages)
+    tool_schema_json = json.dumps(_model_dump(tools_schema or []), ensure_ascii=False)
+    instruction = f"\n\nAvailable tools JSON schema:\n{tool_schema_json}\n\n{_normal_system_prompt()}"
+    prompt_messages = _apply_system_instructions(prompt_messages, instruction)
+    prompt_messages = _append_user_reminder(
+        prompt_messages,
+        "IMPORTANT OUTPUT FORMAT: Output the JSON object now. Do not output markdown, code fences, or explanations.",
+    )
+    if prompt_messages and prompt_messages[-1].get("role") == "tool":
+        prompt_messages.append(
+            {
+                "role": "user",
+                "content": (
+                    "The latest ToolMessage already contains a tool result. "
+                    "Answer based on it now with schema A and set tool_calls to []."
+                ),
+            }
+        )
+    return prompt_messages
+
+
+def _build_plan_prompt_messages(messages: Iterable[Any]) -> list[dict[str, Any]]:
+    prompt_messages = _message_dicts(messages)
+    prompt_messages = _apply_system_instructions(prompt_messages, _plan_system_prompt())
+    prompt_messages = _append_user_reminder(
+        prompt_messages,
+        "请严格输出包含 goal 和 steps 的 JSON 对象，不要输出任何额外文本。",
+    )
+    return prompt_messages
+
+
+def _post_chat_completions(api_base: str, messages: list[dict[str, Any]], temperature: float, max_tokens: int, timeout: float) -> str:
+    payload = {
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    request = urllib_request.Request(
+        f"{api_base.rstrip('/')}/chat/completions",
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib_request.urlopen(request, timeout=timeout) as response:
+            body = response.read().decode("utf-8")
+    except urllib_error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="ignore")
+        raise RuntimeError(f"Remote model server returned HTTP {exc.code}: {detail}") from exc
+    except urllib_error.URLError as exc:
+        raise RuntimeError(f"Failed to reach remote model server: {exc}") from exc
+
+    parsed = json.loads(body)
+    try:
+        return parsed["choices"][0]["message"]["content"]
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"Unexpected model server response: {parsed}") from exc
+
+
+def _load_remote_settings(model_config_path: str | None) -> dict[str, Any]:
+    if not model_config_path:
+        return {}
+    try:
+        data = read_yaml(model_config_path) or {}
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _remote_api_base(config: dict[str, Any]) -> str:
+    remote_model = config.get("remote_model", {})
+    if isinstance(remote_model, dict):
+        api_base = remote_model.get("api_base")
+        if isinstance(api_base, str) and api_base.strip():
+            return api_base
+    model_cfg = config.get("model", {})
+    if isinstance(model_cfg, dict):
+        api_base = model_cfg.get("api_base")
+        if isinstance(api_base, str) and api_base.strip():
+            return api_base
+    return "http://localhost:8013/v1"
+
+
+def _remote_model_name(config: dict[str, Any], fallback: str) -> str:
+    remote_model = config.get("remote_model", {})
+    if isinstance(remote_model, dict):
+        model_name = remote_model.get("model_name") or remote_model.get("model")
+        if isinstance(model_name, str) and model_name.strip():
+            return model_name
+    model_cfg = config.get("model", {})
+    if isinstance(model_cfg, dict):
+        model_name = model_cfg.get("model_name") or model_cfg.get("model")
+        if isinstance(model_name, str) and model_name.strip():
+            return model_name
+    return fallback
+
+
+def _remote_timeout_seconds(config: dict[str, Any]) -> float:
+    remote_model = config.get("remote_model", {})
+    if isinstance(remote_model, dict):
+        timeout = remote_model.get("timeout_seconds")
+        if isinstance(timeout, (int, float)) and timeout > 0:
+            return float(timeout)
+    return 120.0
+
+
+def _remote_max_tokens(config: dict[str, Any], request: LLMRequest) -> int:
+    if request.parameters.get("max_tokens") is not None:
+        return int(request.parameters["max_tokens"])
+    remote_model = config.get("remote_model", {})
+    if isinstance(remote_model, dict):
+        max_tokens = remote_model.get("max_tokens")
+        if isinstance(max_tokens, int) and max_tokens > 0:
+            return max_tokens
+    generation = config.get("generation", {})
+    if isinstance(generation, dict) and isinstance(generation.get("max_new_tokens"), int):
+        return generation["max_new_tokens"]
+    return 1024
+
+
+def _prompt_mode(config: dict[str, Any]) -> str:
+    runtime = config.get("runtime", {})
+    if isinstance(runtime, dict):
+        mode = runtime.get("default_mode")
+        if isinstance(mode, str) and mode.strip():
+            return mode.strip()
+    tool_calling = config.get("tool_calling", {})
+    if isinstance(tool_calling, dict):
+        mode = tool_calling.get("mode")
+        if isinstance(mode, str) and mode.strip():
+            return mode.strip()
+    return "prompt_json"
+
+
+def _remote_temperature(config: dict[str, Any], request: LLMRequest) -> float:
+    if request.parameters.get("temperature") is not None:
+        return float(request.parameters["temperature"])
+    remote_model = config.get("remote_model", {})
+    if isinstance(remote_model, dict):
+        temperature = remote_model.get("temperature")
+        if isinstance(temperature, (int, float)):
+            return float(temperature)
+    generation = config.get("generation", {})
+    if isinstance(generation, dict) and isinstance(generation.get("temperature"), (int, float)):
+        return float(generation["temperature"])
+    return 0.0
+
+
+def _parse_plan_output(raw_text: str) -> Plan:
+    last_error: Exception | None = None
+    for candidate in _json_candidates(raw_text):
+        try:
+            obj = json.loads(candidate)
+            if not isinstance(obj, dict):
+                raise ValueError("plan output JSON must be an object")
+            if "goal" not in obj or "steps" not in obj:
+                raise ValueError("plan output JSON must contain goal and steps")
+            plan = Plan.model_validate(obj)
+            if not plan.steps:
+                raise ValueError("plan output must contain at least one step")
+            return plan
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+    raise ValueError(f"{PLAN_PARSE_ERROR_CONTENT} Last error: {last_error}")
+
+
+def _fallback_plan(request: LLMRequest) -> Plan:
+    goal = _extract_goal(_latest_user_text(request.messages) or _latest_system_text(request.messages) or "Plan-first task")
+    if any(token in goal.lower() for token in ["compare", "comparison", "contrast", "report"]):
+        steps = [
+            PlanStep(step_id=1, description="Collect the relevant source materials for each target.", depends_on=[]),
+            PlanStep(step_id=2, description="Extract key facts, metrics, and risk points from each source.", depends_on=[1]),
+            PlanStep(step_id=3, description="Compare the extracted facts side by side.", depends_on=[2]),
+            PlanStep(step_id=4, description="Write a concise integrated report.", depends_on=[3]),
+        ]
+    else:
+        steps = [
+            PlanStep(step_id=1, description="Analyze the user request and identify the main objective.", depends_on=[]),
+            PlanStep(step_id=2, description="Split the objective into independent subtasks.", depends_on=[1]),
+            PlanStep(step_id=3, description="Merge the subtasks into a final report.", depends_on=[2]),
+        ]
+    return Plan(goal=goal, steps=steps)
+
+
+def _parse_ai_message_output(raw_text: str) -> AIMessage:
+    candidate_message = parse_model_output(raw_text)
+    if candidate_message.plan:
+        raise ValueError("normal mode should not produce a plan")
+    return candidate_message
+
+
+def _mock_generate(request: LLMRequest) -> tuple[str, AIMessage]:
+    tool_messages = _iter_tool_messages(request.messages)
+    if tool_messages:
+        ai_message = _answer_from_tool_message(tool_messages[-1])
+        return json.dumps(_model_dump(ai_message), ensure_ascii=False), ai_message
+
+    text = _latest_user_text(request.messages)
+    names = _tool_names(request.tools_schema)
+    lowered = text.lower()
+
+    wants_file = any(token in lowered for token in ["read", "file", "docs/", ".txt", ".md"]) or any(
+        token in text for token in ["阅读", "文件", "总结"]
+    )
+    wants_calc = any(token in text for token in ["算", "等于", "+", "-", "*", "/", "计算"])
+
+    if wants_file and (not names or "file_reader" in names):
+        ai_message = AIMessage(
+            content="",
+            tool_calls=[
+                ToolCall(
+                    id="call_mock_file_001",
+                    name="file_reader",
+                    args={"path": _extract_path(text), "max_chars": 2000},
+                )
+            ],
+        )
+    elif wants_calc and (not names or "calculator" in names):
+        ai_message = AIMessage(
+            content="",
+            tool_calls=[
+                ToolCall(
+                    id="call_mock_calc_001",
+                    name="calculator",
+                    args={"expression": _extract_expression(text)},
+                )
+            ],
+        )
+    else:
+        ai_message = AIMessage(
+            content="Hello, I am the B4 mock LLM. The mock channel is working.",
+            tool_calls=[],
+        )
+
+    return json.dumps(_model_dump(ai_message), ensure_ascii=False), ai_message
+
+
+def _json_candidates(raw_text: str) -> list[str]:
+    text = raw_text.strip()
+    candidates = [text]
+    candidates.extend(re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL))
+
+    start = text.find("{")
+    if start != -1:
+        depth = 0
+        in_string = False
+        escape = False
+        for index, char in enumerate(text[start:], start=start):
+            if escape:
+                escape = False
+                continue
+            if char == "\\":
+                escape = True
+                continue
+            if char == '"':
+                in_string = not in_string
+            if in_string:
+                continue
+            if char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    candidates.append(text[start : index + 1])
+                    break
+    return candidates
+
+
+def parse_model_output(raw_text: str) -> AIMessage:
+    last_error: Exception | None = None
+    for candidate in _json_candidates(raw_text):
+        try:
+            obj = json.loads(candidate)
+            if not isinstance(obj, dict):
+                raise ValueError("model output JSON must be an object")
+            content = obj.get("content", "")
+            tool_calls = obj.get("tool_calls", obj.get("tool_call", []))
+            if tool_calls is None:
+                tool_calls = []
+            if isinstance(tool_calls, dict):
+                tool_calls = [tool_calls]
+            if not isinstance(content, str):
+                content = str(content)
+            normalized_calls = [
+                ToolCall(
+                    id=str(call.get("id") or f"call_{index:03d}"),
+                    name=str(call["name"]),
+                    args=call.get("args") or {},
+                )
+                for index, call in enumerate(tool_calls, 1)
+            ]
+            has_content = bool(content.strip())
+            has_tools = bool(normalized_calls)
+            if has_content and has_tools:
+                raise ValueError("AIMessage cannot contain both content and tool_calls")
+            return AIMessage(content=content, tool_calls=normalized_calls)
+        except Exception as exc:  # noqa: BLE001 - try all model-output candidates.
+            last_error = exc
+    raise ValueError(f"{PARSE_ERROR_CONTENT} Last error: {last_error}")
+
+
+class LocalAgentLLM:
+    """B4 decision engine.
+
+    Stage 1 uses mock mode to validate the LLMRequest -> LLMResponse contract.
+    The parser and artifact-writing path are kept here so prompt_json mode can be
+    added without changing B1's integration surface.
+    """
+
+    def __init__(
+        self,
+        model_config_path: str | None = None,
+        mode: str = "mock",
+        artifact_dir: str | None = None,
+        model_name: str = "qwen3.5-4b",
+    ) -> None:
+        self.model_config_path = model_config_path
+        self.mode = mode
+        self.artifact_dir = Path(artifact_dir) if artifact_dir else None
+        self.model_name = model_name
+        self.call_count = 0
+
+    def chat(self, request: LLMRequest) -> LLMResponse:
+        start = time.perf_counter()
+        self.call_count += 1
+        config = _load_remote_settings(self.model_config_path)
+        runtime_mode = _prompt_mode(config)
+
+        if request.mode == "plan_first":
+            if self.mode == "mock":
+                raw_text, ai_message = _build_mock_plan(request)
+            elif self.mode == "prompt_json":
+                raw_text = self._generate_remote_text(
+                    config,
+                    _build_plan_prompt_messages(request.messages),
+                    request,
+                )
+                try:
+                    plan = _parse_plan_output(raw_text)
+                except Exception:
+                    plan = _fallback_plan(request)
+                ai_message = AIMessage(
+                    content="I have generated a DAG plan for downstream execution.",
+                    plan=plan.model_dump_json(ensure_ascii=False),
+                    tool_calls=None,
+                )
+            else:
+                raise ValueError("LocalAgentLLM mode must be 'mock' or 'prompt_json'.")
+            finish_reason = "plan"
+        elif self.mode == "mock":
+            raw_text, ai_message = _mock_generate(request)
+            finish_reason = "tool_calls" if ai_message.tool_calls else "stop"
+        elif self.mode == "prompt_json":
+            if runtime_mode == "native_tools":
+                raw_text, ai_message = self._generate_native_tools(request, config)
+            else:
+                raw_text = self._generate_remote_text(
+                    config,
+                    _build_normal_prompt_messages(request.messages, request.tools_schema),
+                    request,
+                )
+                ai_message = self._parse_normal_response(raw_text, request)
+            finish_reason = "tool_calls" if ai_message.tool_calls else "stop"
+        else:
+            raise ValueError("LocalAgentLLM mode must be 'mock' or 'prompt_json'.")
+
+        latency_ms = round((time.perf_counter() - start) * 1000, 3)
+        usage = UsageStats(
+            prompt_tokens=sum(max(1, len(_message_content(message)) // 4) for message in request.messages),
+            completion_tokens=max(1, len(raw_text) // 4),
+            total_tokens=0,
+        )
+        usage.total_tokens = usage.prompt_tokens + usage.completion_tokens
+
+        response = LLMResponse(
+            raw_text=raw_text,
+            parsed_message=ai_message,
+            model_name=request.model_name or self.model_name,
+            latency_ms=latency_ms,
+            usage=usage,
+            finish_reason=finish_reason,
+        )
+        self._write_artifacts(request, response)
+        return response
+
+    def _generate_remote_text(
+        self,
+        config: dict[str, Any],
+        messages: list[dict[str, Any]],
+        request: LLMRequest,
+    ) -> str:
+        api_base = _remote_api_base(config)
+        model_name = _remote_model_name(config, request.model_name or self.model_name)
+        timeout = _remote_timeout_seconds(config)
+        temperature = _remote_temperature(config, request)
+        max_tokens = _remote_max_tokens(config, request)
+        return _post_chat_completions(api_base, messages, temperature, max_tokens, timeout)
+
+    def _generate_native_tools(self, request: LLMRequest, config: dict[str, Any]) -> tuple[str, AIMessage]:
+        if not request.tools_schema:
+            raise ValueError("native_tools mode requires tools_schema")
+
+        api_base = _remote_api_base(config)
+        model_name = _remote_model_name(config, request.model_name or self.model_name)
+        timeout = _remote_timeout_seconds(config)
+        temperature = _remote_temperature(config, request)
+        max_tokens = _remote_max_tokens(config, request)
+
+        messages = _message_dicts(request.messages)
+        payload = {
+            "model": model_name,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "tools": _tool_schema_to_native_tools(request.tools_schema),
+            "tool_choice": "auto",
+        }
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        request_obj = urllib_request.Request(
+            f"{api_base.rstrip('/')}/chat/completions",
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib_request.urlopen(request_obj, timeout=timeout) as response:
+                body = response.read().decode("utf-8")
+        except urllib_error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="ignore")
+            raise RuntimeError(f"Remote model server returned HTTP {exc.code}: {detail}") from exc
+        except urllib_error.URLError as exc:
+            raise RuntimeError(f"Failed to reach remote model server: {exc}") from exc
+
+        parsed = json.loads(body)
+        message = parsed["choices"][0]["message"]
+        raw_text = json.dumps(message, ensure_ascii=False)
+        ai_message = self._parse_native_tools_message(message)
+        return raw_text, ai_message
+
+    def _parse_native_tools_message(self, message: dict[str, Any]) -> AIMessage:
+        content = str(message.get("content", "") or "")
+        raw_tool_calls = message.get("tool_calls") or []
+        if isinstance(raw_tool_calls, dict):
+            raw_tool_calls = [raw_tool_calls]
+        tool_calls: list[ToolCall] = []
+        for index, item in enumerate(raw_tool_calls, 1):
+            function = item.get("function", {}) if isinstance(item, dict) else {}
+            args = function.get("arguments", {}) if isinstance(function, dict) else {}
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except json.JSONDecodeError:
+                    args = {"arguments": args}
+            tool_calls.append(
+                ToolCall(
+                    id=str(item.get("id") or f"call_{index:03d}"),
+                    name=str(function.get("name") or item.get("name") or f"tool_{index:03d}"),
+                    args=args if isinstance(args, dict) else {},
+                )
+            )
+        if content.strip() and tool_calls:
+            raise ValueError("native tool response cannot contain both content and tool_calls")
+        return AIMessage(content=content, tool_calls=tool_calls or None)
+
+    def _parse_normal_response(self, raw_text: str, request: LLMRequest) -> AIMessage:
+        try:
+            return _parse_ai_message_output(raw_text)
+        except Exception:
+            if request.mode == "plan_first":
+                raise
+            return AIMessage(content=raw_text.strip() or PARSE_ERROR_CONTENT, tool_calls=[])
+
+    def _write_artifacts(self, request: LLMRequest, response: LLMResponse) -> None:
+        if not self.artifact_dir:
+            return
+        ensure_dir(self.artifact_dir)
+        stem = f"call_{self.call_count:03d}"
+        write_json(
+            {
+                "mode": self.mode,
+                "raw_text": response.raw_text,
+                "status": "success" if response.parsed_message else "error",
+                "model_name": response.model_name,
+                "generated_at": now_iso(),
+            },
+            self.artifact_dir / f"{stem}_raw_model_output.json",
+        )
+        write_json(
+            _model_dump(response.parsed_message),
+            self.artifact_dir / f"{stem}_ai_message.json",
+        )
+        append_jsonl(
+            {
+                "timestamp": now_iso(),
+                "mode": self.mode,
+                "message_count": len(request.messages),
+                "finish_reason": response.finish_reason,
+                "latency_ms": response.latency_ms,
+            },
+            self.artifact_dir / "llm_run_log.jsonl",
+        )
+
+
+def generate_ai_message(request: LLMRequest, mode: str = "mock", artifact_dir: str | None = None) -> LLMResponse:
+    return LocalAgentLLM(mode=mode, artifact_dir=artifact_dir).chat(request)
